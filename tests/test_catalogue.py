@@ -1,5 +1,6 @@
-import os
+﻿import os
 import tempfile
+import time
 import pytest
 from fastapi.testclient import TestClient
 from app.database import init_db
@@ -10,12 +11,24 @@ from app.main import app
 def client():
     fd, path = tempfile.mkstemp(suffix=".db")
     os.close(fd)
+    previous_db = os.environ.get("DGE_DB_PATH")
     os.environ["DGE_DB_PATH"] = path
     init_db(path)
-    with TestClient(app) as c:
-        yield c
-    if os.path.exists(path):
-        os.remove(path)
+    try:
+        with TestClient(app) as c:
+            yield c
+    finally:
+        if previous_db is None:
+            os.environ.pop("DGE_DB_PATH", None)
+        else:
+            os.environ["DGE_DB_PATH"] = previous_db
+        if os.path.exists(path):
+            for _ in range(10):
+                try:
+                    os.remove(path)
+                    break
+                except PermissionError:
+                    time.sleep(0.05)
 
 
 def test_create_and_fetch_product(client):
