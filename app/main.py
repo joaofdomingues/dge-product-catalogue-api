@@ -1,94 +1,115 @@
-import os
+﻿import os
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 import sqlite3
-from typing import Optional
-from fastapi import FastAPI, HTTPException, Query
-from app.database import DEFAULT_DB_PATH, get_connection, init_db
-from app.schemas import ProductCreate, ProductOut, StockAdjustment
 
-app = FastAPI(title="DGE Product Catalogue API", version="1.0.0")
+app = FastAPI(title="DGE Product Catalogue & Inventory API", version="1.1.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
-def _db_path() -> str:
-    return os.getenv("DGE_DB_PATH", DEFAULT_DB_PATH)
+def get_db_path() -> str:
+    return os.environ.get("DGE_DB_PATH", "catalogue.db")
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(get_db_path())
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db(db_path: str | None = None) -> None:
+    target = db_path or get_db_path()
+    with sqlite3.connect(target) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS products (
+                sku TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                unit_price REAL NOT NULL CHECK(unit_price > 0),
+                stock_qty INTEGER NOT NULL CHECK(stock_qty >= 0)
+            )
+            """
+        )
+        conn.commit()
 
 
 @app.on_event("startup")
-def startup_event() -> None:
-    init_db(_db_path())
+def on_startup() -> None:
+    init_db()
+
+
+class ProductCreate(BaseModel):
+    sku: str = Field(..., min_length=2, max_length=32)
+    name: str = Field(..., min_length=2, max_length=120)
+    category: str = Field(..., min_length=2, max_length=60)
+    unit_price: float = Field(..., gt=0)
+    stock_qty: int = Field(..., ge=0)
+
+
+class StockAdjustment(BaseModel):
+    delta: int
 
 
 @app.get("/health")
-def health_check() -> dict:
+def health():
     return {"status": "ok"}
 
 
-@app.get("/products", response_model=list[ProductOut])
-def list_products(
-    category: Optional[str] = Query(default=None),
-    q: Optional[str] = Query(default=None),
-) -> list[dict]:
-    query = "SELECT id, sku, name, category, unit_price, stock_qty, active FROM products WHERE active = 1"
-    params: list = []
-    if category:
-        query += " AND LOWER(category) = LOWER(?)"
-        params.append(category)
-    if q:
-        query += " AND (LOWER(name) LIKE LOWER(?) OR LOWER(sku) LIKE LOWER(?))"
-        params.extend([f"%{q}%", f"%{q}%"])
-    query += " ORDER BY sku ASC"
-
-    with get_connection(_db_path()) as conn:
-        rows = conn.execute(query, params).fetchall()
-    return [{**dict(r), "active": bool(r["active"])} for r in rows]
+@app.get("/products")
+def list_products():
+    with get_conn() as conn:
+        rows = conn.execute("SELECT sku, name, category, unit_price, stock_qty FROM products ORDER BY sku").fetchall()
+        return [dict(r) for r in rows]
 
 
-@app.get("/products/{sku}", response_model=ProductOut)
-def get_product(sku: str) -> dict:
-    with get_connection(_db_path()) as conn:
+@app.post("/products", status_code=201)
+def create_product(payload: ProductCreate):
+    with get_conn() as conn:
+        existing = conn.execute("SELECT sku FROM products WHERE sku = ?", (payload.sku,)).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail=f"SKU '{payload.sku}' already exists.")
+        conn.execute(
+            "INSERT INTO products (sku, name, category, unit_price, stock_qty) VALUES (?, ?, ?, ?, ?)",
+            (payload.sku, payload.name, payload.category, payload.unit_price, payload.stock_qty),
+        )
+        conn.commit()
+    return payload.model_dump()
+
+
+@app.get("/products/{sku}")
+def get_product(sku: str):
+    with get_conn() as conn:
         row = conn.execute(
-            "SELECT id, sku, name, category, unit_price, stock_qty, active FROM products WHERE sku = ?",
-            (sku,),
-        ).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail=f"Product '{sku}' not found")
-    return {**dict(row), "active": bool(row["active"])}
-
-
-@app.post("/products", response_model=ProductOut, status_code=201)
-def create_product(payload: ProductCreate) -> dict:
-    with get_connection(_db_path()) as conn:
-        try:
-            cur = conn.execute(
-                """
-                INSERT INTO products (sku, name, category, unit_price, stock_qty)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (payload.sku.strip().upper(), payload.name.strip(), payload.category.strip(), payload.unit_price, payload.stock_qty),
-            )
-        except sqlite3.IntegrityError:
-            raise HTTPException(status_code=409, detail=f"SKU '{payload.sku}' already exists")
-        row = conn.execute(
-            "SELECT id, sku, name, category, unit_price, stock_qty, active FROM products WHERE id = ?",
-            (cur.lastrowid,),
-        ).fetchone()
-    return {**dict(row), "active": bool(row["active"])}
-
-
-@app.patch("/products/{sku}/stock", response_model=ProductOut)
-def adjust_stock(sku: str, payload: StockAdjustment) -> dict:
-    with get_connection(_db_path()) as conn:
-        row = conn.execute(
-            "SELECT id, sku, name, category, unit_price, stock_qty, active FROM products WHERE sku = ?",
-            (sku.upper(),),
+            "SELECT sku, name, category, unit_price, stock_qty FROM products WHERE sku = ?", (sku,)
         ).fetchone()
         if not row:
-            raise HTTPException(status_code=404, detail=f"Product '{sku}' not found")
+            raise HTTPException(status_code=404, detail="Product not found.")
+        return dict(row)
+
+
+@app.patch("/products/{sku}/stock")
+def adjust_stock(sku: str, payload: StockAdjustment):
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT sku, name, category, unit_price, stock_qty FROM products WHERE sku = ?", (sku,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Product not found.")
         new_qty = row["stock_qty"] + payload.delta
         if new_qty < 0:
-            raise HTTPException(status_code=400, detail="Insufficient stock for requested dispatch")
-        conn.execute("UPDATE products SET stock_qty = ? WHERE id = ?", (new_qty, row["id"]))
+            raise HTTPException(status_code=400, detail="Insufficient stock for requested adjustment.")
+        conn.execute("UPDATE products SET stock_qty = ? WHERE sku = ?", (new_qty, sku))
+        conn.commit()
         updated = conn.execute(
-            "SELECT id, sku, name, category, unit_price, stock_qty, active FROM products WHERE id = ?",
-            (row["id"],),
+            "SELECT sku, name, category, unit_price, stock_qty FROM products WHERE sku = ?", (sku,)
         ).fetchone()
-    return {**dict(updated), "active": bool(updated["active"])}
+        return dict(updated)
